@@ -177,8 +177,8 @@ Formeln als einfachen Text, kein LaTeX.
 Letzte Zeile immer: „Antwort: …“ (bei Auswahl: „Antwort: <Buchstabe>) <Optionstext>“).`;
 
 function buildContext(q) {
-  const { hits, hints, mats } = search(q, laptop() ? 24 : 10);
-  let budget = laptop() ? 22000 : 6200, parts = [], used = new Set(), seen = new Set();
+  const { hits, hints, mats } = search(q, laptop() ? 12 : 10);
+  let budget = laptop() ? 9000 : 6200, parts = [], used = new Set(), seen = new Set();
   const add = (label, text) => { if (budget <= 300) return; const t = text.slice(0, budget); parts.push(`### ${label}\n${t}`); budget -= t.length + 20; };
   if (mats.length) add("Werkstofftabelle", mats.map((m) => m.text).join("\n"));
   if (hints.length) add("Wichtige Regeln", hints.slice(0, 4).join("\n"));
@@ -323,6 +323,77 @@ async function stream(messages, out, maxTok, stopOnCode) {
   }
   return txt.replace(/<think>[\s\S]*?(<\/think>|$)/g, "").trim();
 }
+/* ---------- Laptop: wie Smart Second Brain mit Tools ---------- */
+const TOOLS = [
+  { type: "function", function: { name: "execute_javascript", description: "Führt JavaScript aus und gibt das Ergebnis zurück. Für alle Rechnungen. Code muss mit return enden.",
+    parameters: { type: "object", properties: { code: { type: "string", description: "JavaScript-Code, z. B. const n=120*1000/(Math.PI*40); return {n};" } }, required: ["code"] } } },
+  { type: "function", function: { name: "read_content", description: "Liest eine Notiz vollständig. Pfad wie im Notiz-Verzeichnis, z. B. 80 ABU/Strafrecht.md",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+  { type: "function", function: { name: "search_notes", description: "Sucht in allen Notizen nach einem Stichwort.",
+    parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } },
+];
+function sysLaptop() {
+  const ag = (DATA.agent || "").replace(/^---[\s\S]*?---\n/, "").replace("{{date}}", new Date().toLocaleDateString("de-CH"));
+  return (ag || SYS) + "\n\n# Hinweis Handy-App\nIn der Nachricht stehen bereits passende Notiz-Auszüge. Reichen sie, antworte direkt daraus. Sonst `read_content` für die ganze Notiz. Rechnungen IMMER mit `execute_javascript`.";
+}
+function runTool(name, args) {
+  if (name === "execute_javascript") return runJs(args.code || args.script || "");
+  if (name === "read_content") {
+    const p = String(args.path || args.file || "").replace(/^Notizen\//, "");
+    const n = DATA.notes.find((x) => x.p === p) || DATA.notes.find((x) => x.p.endsWith(p) || x.t === p.replace(/\.md$/, "").split("/").pop());
+    return n ? n.c.slice(0, 14000) : "Notiz nicht gefunden: " + p;
+  }
+  if (name === "search_notes") {
+    return search(String(args.query || ""), 6).hits.map(({ d }) => `## ${d.note.p} – ${d.head}\n${d.text.slice(0, 900)}`).join("\n\n") || "Nichts gefunden.";
+  }
+  return "Unbekanntes Tool";
+}
+async function chatLaptop(messages, out) {
+  const r = await fetch(lurl() + "/api/chat", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LMODEL, messages, tools: TOOLS, stream: true, think: $("#think").checked, keep_alive: "3h",
+      options: { num_ctx: 20480, temperature: 0.2, num_predict: 1200, repeat_penalty: 1.1 } }),
+  });
+  if (!r.ok) throw new Error("Laptop antwortet mit " + r.status);
+  const rd = r.body.getReader(), dec = new TextDecoder();
+  let txt = "", buf = "", calls = [];
+  while (true) {
+    const { value, done } = await rd.read(); if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i; while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line) continue;
+      const j = JSON.parse(line);
+      txt += j.message?.content || "";
+      if (j.message?.tool_calls) calls.push(...j.message.tool_calls);
+    }
+    out.innerHTML = md(txt) || '<span class="think">denkt nach …</span>';
+  }
+  return { txt, calls };
+}
+async function askLaptop(q, box) {
+  const { ctx, sources } = buildContext(q);
+  const msgs = [{ role: "system", content: sysLaptop() },
+    { role: "user", content: `${q}\n\n[Notiz-Auszüge zur Frage:\n${ctx}]\n\n[Prüfungsregel: Theoriefrage → aus den Auszügen bzw. Tool read_content mit der passenden Notiz. Rechenaufgabe → ZUERST Tool execute_javascript. Auswahlfrage mit A) B) C): zuerst JEDE Option einzeln als Liste prüfen „A) … ✓ oder ✗ + Grund“; bei NICHT/KEIN/FALSCH die Option mit ✗ wählen, sonst die mit ✓. Erst danach antworten.]` }];
+  box.innerHTML = "";
+  for (let round = 0; round < 5; round++) {
+    const out = document.createElement("div"); box.appendChild(out);
+    const { txt, calls } = await chatLaptop(msgs, out);
+    if (!calls.length || round === 4) { if (!txt.trim()) out.innerHTML = '<span class="err">Keine Antwort erhalten.</span>'; break; }
+    msgs.push({ role: "assistant", content: txt, tool_calls: calls });
+    for (const c of calls) {
+      const name = c.function?.name; let args = c.function?.arguments || {};
+      if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = { code: args }; } }
+      let res; try { res = runTool(name, args); } catch (e) { res = "Fehler: " + e.message; }
+      if (name === "read_content" && args.path) sources.unshift(String(args.path));
+      const shown = name === "execute_javascript" ? `Rechnung: ${args.code}\n= ${res}` : `${name === "read_content" ? "liest" : "sucht"}: ${args.path || args.query}`;
+      out.insertAdjacentHTML("beforeend", `<div class="calc">${esc(shown)}</div>`);
+      msgs.push({ role: "tool", content: String(res), tool_name: name });
+    }
+  }
+  return [...new Set(sources)].slice(0, 4);
+}
+
 async function ask(q) {
   if (busy || !q.trim()) return;
   if (!DATA) { $("#lock").classList.add("on"); return; }
@@ -332,6 +403,14 @@ async function ask(q) {
   try {
     if (!(laptop() ? await laptopCheck() : await loadModel())) { box.innerHTML = '<span class="err">Die KI ist nicht geladen.</span>'; return; }
     const t0 = performance.now();
+    if (laptop()) {
+      const srcs = await askLaptop(q, box);
+      const src = document.createElement("div"); src.className = "src";
+      src.innerHTML = srcs.map((p) => `<button data-note="${esc(p)}">${esc(p.split("/").pop().replace(/\.md$/, ""))}</button>`).join("")
+        + `<button disabled>${((performance.now() - t0) / 1000).toFixed(0)} s</button>`;
+      box.appendChild(src);
+      return;
+    }
     const { ctx, sources } = buildContext(q);
     const user = `Notizen-Auszüge:\n${ctx}\n\n---\nAufgabe: ${q}\n\n[Prüfungsregel: Theoriefrage → aus den Auszügen antworten. Rechenaufgabe → ZUERST nur den js-Codeblock. Auswahlfrage → jede Option einzeln mit ✓/✗ prüfen, dann antworten.]`;
     const msgs = [{ role: "system", content: SYS }, { role: "user", content: user }];
