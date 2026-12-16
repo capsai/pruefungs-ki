@@ -380,6 +380,7 @@ async function askLaptop(q, box) {
     const out = document.createElement("div"); box.appendChild(out);
     const { txt, calls } = await chatLaptop(msgs, out);
     if (!calls.length || round === 4) { if (!txt.trim()) out.innerHTML = '<span class="err">Keine Antwort erhalten.</span>'; break; }
+    if (!txt.trim()) out.innerHTML = "";
     msgs.push({ role: "assistant", content: txt, tool_calls: calls });
     for (const c of calls) {
       const name = c.function?.name; let args = c.function?.arguments || {};
